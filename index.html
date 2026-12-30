@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
 <title>Ledger: your money, month by month</title>
 <style>
 :root{--bg:#000;--tx:#f5f1e8;--mut:#918c82;--line:#23211d;--panel:#0b0a09d9;--gold:#e8b865;--in:#72d6a4;--out:#ff7d6b;--mv:#8fb4ff}
@@ -48,15 +49,20 @@ dialog label{display:block;margin:12px 0;color:var(--mut);font-size:.85rem}
 dialog input,dialog select{margin-top:4px;color:var(--tx);font-size:1rem}
 #toast{position:fixed;left:20px;bottom:20px;z-index:7;max-width:calc(100% - 120px);background:var(--bg);border:1px solid var(--gold);border-radius:14px;padding:10px 14px}
 footer{padding:56px 20px 110px;text-align:center}
+#gate{position:fixed;inset:0;z-index:20;background:var(--bg);display:grid;place-content:center;justify-items:center;gap:16px;text-align:center;padding:24px}[hidden]{display:none!important}
 </style>
 </head>
 <body>
-<header><div><b style="color:var(--gold)">Ledger</b><nav><a href="#activity">Activity</a><a href="#insights">Insights</a><a href="#budgets">Budgets</a><a href="#goals">Goals</a><a href="#wallets">Wallets</a><a href="#settings">Settings</a></nav></div></header>
+<header><div><b style="color:var(--gold)">Ledger</b><nav><a href="#activity">Activity</a><a href="#insights">Insights</a><a href="#budgets">Budgets</a><a href="#goals">Goals</a><a href="#wallets">Wallets</a><a href="#settings">Settings</a></nav><small id="sync"></small></div></header>
+<div id="gate"><h1>Ledger</h1><p id="msg" class="mut">Loading…</p><button id="login" class="gold" hidden>Sign in with Google</button></div>
 <main id="app"></main>
 <button id="add" class="gold" data-a="tx" aria-label="Add transaction">+</button>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status" hidden></div>
 <input type="file" id="file" hidden>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
 <script>
 const $=s=>document.querySelector(s), KEY="ledger-v2";
 const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,7);
@@ -74,17 +80,63 @@ function seed(){
     icons:{},goals:[{id:uid(),name:"Emergency fund",target:100000,saved:35000,sample:true}],recurring:[],currency:"₹",theme:"dark"};
 }
 const fix=d=>{const o={...seed(),tx:[],wallets:[],budgets:{},goals:[],recurring:[],...d};if(!["₹","$","€","£","¥","AED "].includes(o.currency))o.currency="₹";return o};
-let D=seed(), canSave=true, month=today().slice(0,7), filter="all", q="", dayF="", undo=null, timer;
-try{const s=localStorage.getItem(KEY);if(s)D=fix(JSON.parse(s))}catch(e){canSave=false}
-const save=()=>{if(!canSave)return false;try{localStorage.setItem(KEY,JSON.stringify(D));return true}catch(e){return false}};
+let D=fix({}), base=new Map(), col=null, stop=null, month=today().slice(0,7), filter="all", q="", dayF="", undo=null, timer;
+// Each entry is stored as its own cloud record, so edits from two devices don't overwrite each other
+const LISTS=["tx","wallets","goals","recurring"], META=["budgets","cats","icons","currency","theme"];
+const flat=d=>new Map([...LISTS.flatMap(k=>d[k].map(x=>[k+"_"+x.id,JSON.stringify(x)])),...META.map(k=>["meta_"+k,JSON.stringify(d[k])])]);
+function save(){
+  try{D.background?localStorage.setItem("ledger-bg",D.background):localStorage.removeItem("ledger-bg")}catch(e){}
+  if(!col)return false;
+  const next=flat(D), ops=[];
+  next.forEach((v,k)=>{if(base.get(k)!==v)ops.push([k,v])});
+  base.forEach((v,k)=>{if(!next.has(k))ops.push([k,null])});
+  base=next;
+  for(let i=0;i<ops.length;i+=400){
+    const batch=firebase.firestore().batch();
+    ops.slice(i,i+400).forEach(([k,v])=>v===null?batch.delete(col.doc(k)):batch.set(col.doc(k),{v}));
+    batch.commit().catch(e=>say("Sync failed: "+e.code));
+  }
+  return true;
+}
+function receive(snap){
+  const cached=snap.metadata.fromCache;
+  $("#sync").textContent=snap.metadata.hasPendingWrites?"Waiting to sync":cached?"Offline":"Synced";
+  if(snap.empty&&cached){$("#msg").textContent="Connecting. The first sign-in on a device needs internet.";return}
+  const d={tx:[],wallets:[],goals:[],recurring:[]};
+  snap.forEach(doc=>{const i=doc.id.indexOf("_"),k=doc.id.slice(0,i),v=JSON.parse(doc.data().v);if(k==="meta")d[doc.id.slice(i+1)]=v;else if(LISTS.includes(k))d[k].push(v)});
+  d.wallets.sort((a,b)=>a.id.localeCompare(b.id));
+  const nd=fix(d);try{nd.background=localStorage.getItem("ledger-bg")||undefined}catch(e){}
+  const incoming=flat(nd), differs=incoming.size!==base.size||[...incoming].some(([k,v])=>base.get(k)!==v);
+  const first=!$("#gate").hidden;
+  if(differs||first){D=nd;base=incoming;undo=null;$("#toast").hidden=true}
+  if(snap.empty){D.wallets=[["0a","Cash"],["0b","Bank Account"],["0c","UPI"],["0d","Credit Card"]].map(([id,name])=>({id,name,opening:0}));save()}
+  if(!cached){const n=D.tx.length;runRecurring();if(D.tx.length!==n){save();render()}}
+  if(differs||first||snap.empty){$("#gate").hidden=true;$("#add").hidden=false;render()}
+}
+function start(){
+  $("#add").hidden=true;
+  if(!window.firebase){$("#msg").textContent="Couldn’t load the sync service. Connect to the internet and reload.";return}
+  firebase.initializeApp({apiKey:"AIzaSyCQPkr4K8OukwAXOOIAXnUAPKMw0KVOQ8E",authDomain:"gpersonalbudget.firebaseapp.com",projectId:"gpersonalbudget",storageBucket:"gpersonalbudget.firebasestorage.app",messagingSenderId:"471542905351",appId:"1:471542905351:web:1294751f270984467c88a2"});
+  const db=firebase.firestore(), auth=firebase.auth();
+  db.enablePersistence({synchronizeTabs:true}).catch(()=>{});
+  $("#login").onclick=()=>auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()).catch(e=>$("#msg").textContent="Sign-in failed: "+e.code);
+  auth.onAuthStateChanged(user=>{
+    if(stop)stop();stop=null;col=null;base=new Map();D=fix({});undo=null;$("#app").innerHTML="";$("#dlg").close?.();
+    $("#gate").hidden=false;$("#add").hidden=true;$("#login").hidden=!!user;$("#sync").textContent="";
+    $("#msg").textContent=user?"Loading your data…":"Sign in to see your budget on all your devices.";
+    if(!user)return;
+    col=db.collection("users").doc(user.uid).collection("records");
+    stop=col.onSnapshot({includeMetadataChanges:true},receive,e=>{$("#gate").hidden=false;$("#msg").textContent="Couldn’t load your data: "+e.code+". Check the Firestore rules."});
+  });
+}
 function say(msg,u){undo=u||null;$("#toast").innerHTML=esc(msg)+(u?' <button data-a="undo">Undo</button>':"");$("#toast").hidden=false;clearTimeout(timer);timer=setTimeout(()=>$("#toast").hidden=true,6000)}
-function change(fn,msg){const before=JSON.stringify(D);fn();const ok=save();render();if(!ok)say("This browser isn’t saving. Export a JSON backup in Settings.");else if(msg)say(msg,before)}
+function change(fn,msg){const before=JSON.stringify(D);fn();const ok=save();render();if(!ok)say("Sign in to save changes.");else if(msg)say(msg,before)}
 function runRecurring(){
   const now=today();
   D.recurring.forEach(r=>{for(;;){
     const [y,m]=r.next.split("-").map(Number), date=`${r.next}-${pad(Math.min(r.day,new Date(y,m,0).getDate()))}`;
     if(!m||date>now)break;
-    D.tx.push({...r.t,id:uid(),date});r.next=iso(new Date(y,m,1)).slice(0,7);
+    if(!D.tx.some(t=>t.id===r.id+"-"+r.next))D.tx.push({...r.t,id:r.id+"-"+r.next,date});r.next=iso(new Date(y,m,1)).slice(0,7);
   }});
 }
 const money=n=>(n<0?"−":"")+D.currency+Math.abs(n).toLocaleString(D.currency==="₹"?"en-IN":"en-US",{maximumFractionDigits:2});
@@ -131,8 +183,8 @@ function render(){
   <section id="settings"><h2>Settings</h2><div class="grid">
    <div class="panel">Categories<div class="row" style="margin-top:12px">${["expense","income"].flatMap(k=>D.cats[k].map(c=>`<button data-a="cat" data-k="${k}" data-id="${esc(c)}">${icon(c)} ${esc(c)}</button>`)).join("")}<button class="gold" data-a="cat">Add category</button></div></div>
    <div class="panel">Monthly repeats${D.recurring.map(r=>`<div class="item"><span>${icon(r.t.category)}</span><span>${esc(r.t.note||r.t.category)}<small>${money(r.t.amount)} on day ${+r.day}</small></span><button data-a="stop" data-id="${esc(r.id)}">Stop</button></div>`).join("")||'<small>Tick “Repeat monthly” when adding a transaction.</small>'}</div>
-   <div class="panel">Data and appearance<div class="row" style="margin-top:12px">${[["csv","Export CSV"],["json","Export JSON"],["import","Import file"],["theme","Light or dark"],["bg","Choose background"],["nobg","Default artwork"],["clear","Clear sample data"]].map(([a,l])=>`<button data-a="${a}">${l}</button>`).join("")}<select id="cur" aria-label="Currency">${["₹","$","€","£","¥","AED "].map(c=>`<option ${c===D.currency?"selected":""}>${c}</option>`).join("")}</select></div></div></div></section>
-  <footer class="mut">Works offline. Your data stays in this browser, so export a backup now and then.</footer></div>`;
+   <div class="panel">Data and appearance<div class="row" style="margin-top:12px">${[["csv","Export CSV"],["json","Export JSON"],["import","Import file"],["theme","Light or dark"],["bg","Choose background"],["nobg","Default artwork"],["signout","Sign out"]].map(([a,l])=>`<button data-a="${a}">${l}</button>`).join("")}<select id="cur" aria-label="Currency">${["₹","$","€","£","¥","AED "].map(c=>`<option ${c===D.currency?"selected":""}>${c}</option>`).join("")}</select></div></div></div></section>
+  <footer class="mut">Synced to your Google account. Export a backup now and then.</footer></div>`;
   if(D.background?.startsWith("data:image/"))$("#hero").style.backgroundImage=`url("${D.background.replace(/"/g,"")}")`;
 }
 // One dialog builder for every editor. Field: [name,label,type,value,options]
@@ -210,11 +262,11 @@ const actions={
   budget:b=>{const c=b.dataset.id;form("Monthly limit",[["v",esc(c)+" limit (0 removes it)","number",D.budgets[c]||""]],v=>change(()=>{+v.v>0?D.budgets[c]=+v.v:delete D.budgets[c]}))},
   goal:b=>{const g=D.goals.find(x=>x.id===b.dataset.id);form(g?"Edit goal":"New goal",[["name","Name","text",g?.name||""],["target","Target","number",g?.target||""],["saved","Saved so far","number",g?.saved||0]],v=>{
     if(!v.name.trim()||!(v.target>0))return "Add a name and a target above zero.";
-    const n={id:g?.id||uid(),name:v.name.trim(),target:+v.target,saved:+v.saved};change(()=>D.goals=g?D.goals.map(x=>x===g?n:x):[...D.goals,n])},g&&(()=>change(()=>D.goals=D.goals.filter(x=>x!==g),"Goal deleted.")))},
+    const n={id:g?.id||uid(),name:v.name.trim(),target:+v.target,saved:+v.saved};change(()=>D.goals=g?D.goals.map(x=>x.id===g.id?n:x):[...D.goals,n])},g&&(()=>change(()=>D.goals=D.goals.filter(x=>x.id!==g.id),"Goal deleted.")))},
   wallet:b=>{const w=D.wallets.find(x=>x.id===b.dataset.id);form(w?"Edit wallet":"New wallet",[["name","Name","text",w?.name||""],["balance","Current balance (negative if owed)","number",w?bal(w):0]],v=>{
     if(!v.name.trim())return "Add a name.";
-    change(()=>{const id=w?.id||uid(),n={id,name:v.name.trim(),opening:+v.balance-bal({id,opening:0})};D.wallets=w?D.wallets.map(x=>x===w?n:x):[...D.wallets,n]})},
-    w&&(()=>D.tx.some(t=>t.wallet===w.id||t.to===w.id)||D.recurring.some(r=>r.t.wallet===w.id||r.t.to===w.id)?say("Move or delete this wallet’s transactions and repeats first."):change(()=>D.wallets=D.wallets.filter(x=>x!==w),"Wallet deleted.")))},
+    change(()=>{const id=w?.id||uid(),n={id,name:v.name.trim(),opening:+v.balance-bal({id,opening:0})};D.wallets=w?D.wallets.map(x=>x.id===w.id?n:x):[...D.wallets,n]})},
+    w&&(()=>D.tx.some(t=>t.wallet===w.id||t.to===w.id)||D.recurring.some(r=>r.t.wallet===w.id||r.t.to===w.id)?say("Move or delete this wallet’s transactions and repeats first."):change(()=>D.wallets=D.wallets.filter(x=>x.id!==w.id),"Wallet deleted.")))},
   cat:b=>{const c=b.dataset.id,k=b.dataset.k;form(c?esc(c):"New category",[...(c?[]:[["name","Name","text",""],["kind","Type","select","expense",[["expense","Expense"],["income","Income"]]]]),["icon","Icon","select",c?D.icons[c]||DEF[c]||"🏷️":"🏷️",EMOJI.map(e=>[e,e])]],v=>{
     const name=c||v.name.trim();
     if(!name||(!c&&D.cats[v.kind].some(x=>x.toLowerCase()===name.toLowerCase())))return "Enter a new name.";
@@ -228,14 +280,14 @@ const actions={
   import:()=>pick(".csv,.json",importFile),
   bg:()=>pick("image/*",async f=>{try{const i=await createImageBitmap(f),k=Math.min(1,1600/i.width),c=document.createElement("canvas");c.width=i.width*k;c.height=i.height*k;c.getContext("2d").drawImage(i,0,0,c.width,c.height);change(()=>D.background=c.toDataURL("image/jpeg",.75))}catch(e){say("That image couldn’t be read.")}}),
   nobg:()=>change(()=>delete D.background),
-  clear:()=>change(()=>{D.tx=D.tx.filter(t=>!t.sample);D.goals=D.goals.filter(g=>!g.sample);const s=seed().budgets;for(const c in s)if(D.budgets[c]===s[c])delete D.budgets[c];D.wallets.forEach(w=>{if(w.sample){w.opening=0;delete w.sample}})},"Sample data cleared.")
+  signout:()=>firebase.auth().signOut()
 };
 document.addEventListener("click",e=>{const b=e.target.closest("[data-a]");if(b)actions[b.dataset.a](b)});
 document.addEventListener("input",e=>{if(e.target.id==="q"){q=e.target.value;$("#list").innerHTML=list()}});
 document.addEventListener("change",e=>{if(e.target.id==="cur")change(()=>D.currency=e.target.value)});
-document.addEventListener("keydown",e=>{if(e.key==="n"&&!$("#dlg").open&&!/INPUT|SELECT/.test(e.target.tagName)){e.preventDefault();txForm()}});
-runRecurring();render();
-if(!canSave)say("Saved data couldn’t be read, so nothing will be overwritten.");else if(!save())say("This browser isn’t saving. Export backups.");
+document.addEventListener("keydown",e=>{if(e.key==="n"&&$("#gate").hidden&&!$("#dlg").open&&!/INPUT|SELECT/.test(e.target.tagName)){e.preventDefault();txForm()}});
+start();
+if("serviceWorker" in navigator&&location.protocol==="https:")navigator.serviceWorker.register("sw.js");
 </script>
 </body>
 </html>
